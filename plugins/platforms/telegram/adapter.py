@@ -6157,6 +6157,18 @@ class TelegramAdapter(BasePlatformAdapter):
             )
             return
 
+        # --- Dotter physician-review callbacks (dr:verb:card_token) ---
+        if data.startswith("dr:"):
+            await self._handle_dotter_review_callback(
+                query,
+                data,
+                query_chat_id=query_chat_id,
+                query_chat_type=query_chat_type,
+                query_thread_id=query_thread_id,
+                query_user_name=query_user_name,
+            )
+            return
+
         # --- Exec approval callbacks (ea:choice:id) ---
         if data.startswith("ea:"):
             parts = data.split(":", 2)
@@ -6515,6 +6527,87 @@ class TelegramAdapter(BasePlatformAdapter):
         "vip":          ("vip-add.sh",         ["email"],  "✓ marked VIP",         True),
         "vip-domain":   ("vip-add.sh",         ["domain"], "✓ marked VIP domain",  True),
     }
+
+    async def _handle_dotter_review_callback(
+        self,
+        query,
+        data: str,
+        *,
+        query_chat_id,
+        query_chat_type,
+        query_thread_id,
+        query_user_name,
+    ) -> None:
+        """Dispatch a Dotter physician-review button (dr:verb:card_token).
+
+        This applies a clinical review decision, so it is authorization-gated
+        like exec approvals rather than treated as a normal inline action. The
+        decision tool itself re-checks the card token, the delivered outbox and
+        the content hash; nothing here is trusted to have got that right.
+        """
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            await query.answer(text="Invalid review data.")
+            return
+        verb, token = parts[1], parts[2]
+
+        caller_id = str(getattr(query.from_user, "id", ""))
+        if not self._is_callback_user_authorized(
+            caller_id,
+            chat_id=query_chat_id,
+            chat_type=str(query_chat_type) if query_chat_type is not None else None,
+            thread_id=str(query_thread_id) if query_thread_id is not None else None,
+            user_name=query_user_name,
+        ):
+            await query.answer(text="⛔ You are not authorized to review clinical content.")
+            return
+
+        decisions = {"approve": "APPROVE", "reject": "REJECT"}
+        decision = decisions.get(verb)
+        if not decision:
+            await query.answer(text=f"Unknown review verb: {verb}")
+            return
+
+        script_path = _Path.home() / ".hermes" / "scripts" / "dotter-review" / "decide.sh"
+        if not script_path.exists():
+            await query.answer(text="❌ dotter-review/decide.sh missing")
+            logger.error("[%s] dotter-review script missing: %s", self.name, script_path)
+            return
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(script_path), token, decision,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=90)
+            if proc.returncode == 0:
+                label = f"✅ {decision.title()}d"
+                logger.info("[%s] dotter-review ok: verb=%s token=%s", self.name, verb, token)
+            else:
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                last_line = stderr_text.splitlines()[-1] if stderr_text else f"exit {proc.returncode}"
+                label = f"❌ {verb} failed: {last_line[:80]}"
+                logger.error(
+                    "[%s] dotter-review failed: verb=%s token=%s rc=%s stderr=%s",
+                    self.name, verb, token, proc.returncode, stderr_text,
+                )
+        except asyncio.TimeoutError:
+            label = f"❌ {verb} timed out"
+            logger.error("[%s] dotter-review timed out: verb=%s token=%s", self.name, verb, token)
+        except Exception as exc:
+            label = f"❌ {verb} error: {exc}"
+            logger.error("[%s] dotter-review error: %s", self.name, exc, exc_info=True)
+
+        await query.answer(text=label)
+        try:
+            existing = query.message.text or "" if query.message else ""
+            await query.edit_message_text(
+                text=f"{existing}\n\n{label} — {token}",
+                reply_markup=None,
+            )
+        except Exception:
+            pass  # non-fatal if edit fails
 
     async def _handle_gmail_triage_callback(
         self,
